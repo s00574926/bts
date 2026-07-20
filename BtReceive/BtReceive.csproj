@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows10.0.19041</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>bt-receive</AssemblyName>
+    <RootNamespace>BtReceive</RootNamespace>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Protocol\CustomBluetooth.cs" Link="Protocol\CustomBluetooth.cs" />
+    <Compile Include="..\Protocol\CustomObexReceiver.cs" Link="Protocol\CustomObexReceiver.cs" />
+    <PackageReference Include="InTheHand.Net.Bluetooth" Version="4.2.4" />
+  </ItemGroup>
+</Project>

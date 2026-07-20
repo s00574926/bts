@@ -13,6 +13,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="BtReceive\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="InTheHand.Net.Bluetooth" Version="4.2.4" />
     <PackageReference Include="InTheHand.Net.Obex" Version="4.1.0" />
   </ItemGroup>
