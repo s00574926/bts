@@ -1,3 +1,4 @@
+using BtSend.Protocol;
 using InTheHand.Net;
 using InTheHand.Net.Bluetooth;
 using InTheHand.Net.Sockets;
@@ -8,66 +9,25 @@ internal static class Program
 {
     private const int Success = 0;
     private const int UsageError = 2;
-    private const int DeviceNotFound = 3;
-    private const int AmbiguousDevice = 4;
     private const int TransferFailed = 5;
+    private const int TransferTimeoutMs = 60_000;
 
     private static int Main(string[] args)
     {
-        try
-        {
-            return Run(args);
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"bt-send: {ex.Message}");
-            return TransferFailed;
-        }
-    }
-
-    private static int Run(string[] args)
-    {
-        if (args.Length == 0 || HasOption(args, "-h", "--help", "/?"))
+        if (args.Length == 1 && IsOption(args[0], "-h", "--help", "/?"))
         {
             PrintUsage();
-            return args.Length == 0 ? UsageError : Success;
+            return Success;
         }
 
-        if (args.Length == 1 && IsOption(args[0], "--list", "list"))
-        {
-            return ListDevices();
-        }
-
-        var timeoutMs = 60_000;
-        var positional = new List<string>();
-
-        for (var i = 0; i < args.Length; i++)
-        {
-            var arg = args[i];
-            if (IsOption(arg, "--timeout"))
-            {
-                if (i + 1 >= args.Length || !int.TryParse(args[++i], out var seconds) || seconds <= 0)
-                {
-                    Console.Error.WriteLine("bt-send: --timeout requires a positive number of seconds.");
-                    return UsageError;
-                }
-
-                timeoutMs = checked(seconds * 1000);
-                continue;
-            }
-
-            positional.Add(arg);
-        }
-
-        if (positional.Count != 2)
+        if (args.Length != 2)
         {
             PrintUsage();
             return UsageError;
         }
 
-        var filePath = Path.GetFullPath(positional[0]);
-        var target = positional[1].Trim();
-
+        var filePath = Path.GetFullPath(args[0]);
+        var target = args[1].Trim();
         if (!File.Exists(filePath))
         {
             Console.Error.WriteLine($"bt-send: file not found: {filePath}");
@@ -80,107 +40,100 @@ internal static class Program
             return UsageError;
         }
 
-        using var client = new BluetoothClient();
-        var deviceResult = FindDevice(client, target);
-        if (deviceResult.ExitCode != Success)
+        using var stop = new CancellationTokenSource();
+        BluetoothClient? activeClient = null;
+        ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
         {
-            return deviceResult.ExitCode;
-        }
-
-        var device = deviceResult.Device!;
-        var remoteName = Path.GetFileName(filePath);
-
-        Console.WriteLine($"Sending \"{filePath}\" to \"{device.DeviceName}\" ({FormatAddress(device.DeviceAddress)})...");
-
-        var request = new ObexWebRequest(device.DeviceAddress, remoteName)
-        {
-            Timeout = timeoutMs
+            eventArgs.Cancel = true;
+            stop.Cancel();
+            activeClient?.Close();
         };
-        request.ReadFile(filePath);
+        Console.CancelKeyPress += cancelHandler;
 
-        using var response = (ObexWebResponse)request.GetResponse();
-        Console.WriteLine($"Transfer completed: {response.StatusCode}");
-        return Success;
+        try
+        {
+            return SendToReceiver(filePath, target, stop.Token, client => activeClient = client);
+        }
+        catch (OperationCanceledException)
+        {
+            Console.Error.WriteLine("bt-send: cancelled.");
+            return TransferFailed;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"bt-send: {ex.Message}");
+            return TransferFailed;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= cancelHandler;
+        }
     }
 
-    private static int ListDevices()
+    private static int SendToReceiver(
+        string filePath,
+        string target,
+        CancellationToken cancellationToken,
+        Action<BluetoothClient?> setActiveClient)
     {
-        using var client = new BluetoothClient();
-        var devices = Discover(client);
-
-        if (devices.Count == 0)
-        {
-            Console.WriteLine("No remembered, authenticated, or discoverable Bluetooth devices found.");
-            return Success;
-        }
-
-        foreach (var device in devices.OrderBy(d => d.DeviceName, StringComparer.OrdinalIgnoreCase))
-        {
-            var flags = new List<string>();
-            if (device.Authenticated)
-            {
-                flags.Add("paired");
-            }
-
-            if (device.Connected)
-            {
-                flags.Add("connected");
-            }
-
-            var suffix = flags.Count == 0 ? string.Empty : $" [{string.Join(", ", flags)}]";
-            Console.WriteLine($"{device.DeviceName}\t{FormatAddress(device.DeviceAddress)}{suffix}");
-        }
-
-        return Success;
-    }
-
-    private static DeviceLookup FindDevice(BluetoothClient client, string target)
-    {
-        var devices = Discover(client);
-
-        var addressTarget = NormalizeAddress(target);
+        using var discoveryClient = new BluetoothClient();
+        var devices = discoveryClient.DiscoverDevices(255);
+        var normalizedAddress = NormalizeAddress(target);
         var matches = devices
-            .Where(d => MatchesDevice(d, target, addressTarget))
-            .GroupBy(d => d.DeviceAddress)
-            .Select(g => g.First())
+            .Where(device => MatchesDevice(device, target, normalizedAddress))
+            .GroupBy(device => device.DeviceAddress)
+            .Select(group => group.First())
             .ToList();
 
         if (matches.Count == 0)
         {
             Console.Error.WriteLine($"bt-send: Bluetooth device not found: {target}");
-            Console.Error.WriteLine("Run `bt-send --list` to see visible devices. The target may need to be paired or discoverable.");
-            return new DeviceLookup(null, DeviceNotFound);
+            return TransferFailed;
         }
 
         if (matches.Count > 1)
         {
             Console.Error.WriteLine($"bt-send: multiple Bluetooth devices match: {target}");
-            foreach (var match in matches)
-            {
-                Console.Error.WriteLine($"  {match.DeviceName}\t{FormatAddress(match.DeviceAddress)}");
-            }
-
-            Console.Error.WriteLine("Use the full device name or Bluetooth address.");
-            return new DeviceLookup(null, AmbiguousDevice);
+            return TransferFailed;
         }
 
-        return new DeviceLookup(matches[0], Success);
-    }
+        var device = matches[0];
+        using var client = new BluetoothClient();
+        setActiveClient(client);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var endpoint = new BluetoothEndPoint(
+                device.DeviceAddress,
+                CustomBluetooth.ServiceUuid,
+                CustomBluetooth.RfcommChannel);
+            client.Connect(endpoint);
 
-    private static IReadOnlyCollection<BluetoothDeviceInfo> Discover(BluetoothClient client)
-    {
-        const int maxDevices = 255;
-        return client.DiscoverDevices(maxDevices);
+            using var stream = client.GetStream();
+            var request = new ObexWebRequest(
+                new Uri($"obex:///{Uri.EscapeDataString(Path.GetFileName(filePath))}"),
+                stream)
+            {
+                Timeout = TransferTimeoutMs
+            };
+            request.ReadFile(filePath);
+
+            Console.WriteLine($"Sending \"{filePath}\" to \"{device.DeviceName}\" ({FormatAddress(device.DeviceAddress)})...");
+            using var response = (ObexWebResponse)request.GetResponse();
+            cancellationToken.ThrowIfCancellationRequested();
+            Console.WriteLine($"Transfer completed: {response.StatusCode}");
+            return Success;
+        }
+        finally
+        {
+            setActiveClient(null);
+        }
     }
 
     private static bool MatchesDevice(BluetoothDeviceInfo device, string target, string? normalizedAddress)
     {
-        if (normalizedAddress is not null && NormalizeAddress(device.DeviceAddress.ToString()) == normalizedAddress)
-        {
-            return true;
-        }
-
-        return string.Equals(device.DeviceName, target, StringComparison.OrdinalIgnoreCase);
+        return (normalizedAddress is not null && NormalizeAddress(device.DeviceAddress.ToString()) == normalizedAddress)
+            || string.Equals(device.DeviceName, target, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string? NormalizeAddress(string value)
@@ -197,11 +150,6 @@ internal static class Program
             : compact;
     }
 
-    private static bool HasOption(IEnumerable<string> args, params string[] names)
-    {
-        return args.Any(arg => IsOption(arg, names));
-    }
-
     private static bool IsOption(string arg, params string[] names)
     {
         return names.Any(name => string.Equals(arg, name, StringComparison.OrdinalIgnoreCase));
@@ -210,14 +158,6 @@ internal static class Program
     private static void PrintUsage()
     {
         Console.Error.WriteLine("Usage:");
-        Console.Error.WriteLine("  bt-send --list");
-        Console.Error.WriteLine("  bt-send [--timeout <seconds>] <file> <device-name-or-address>");
-        Console.Error.WriteLine();
-        Console.Error.WriteLine("Examples:");
-        Console.Error.WriteLine("  bt-send --list");
-        Console.Error.WriteLine("  bt-send C:\\Temp\\photo.jpg \"Pixel 9\"");
-        Console.Error.WriteLine("  bt-send --timeout 120 C:\\Temp\\photo.jpg 00:11:22:33:44:55");
+        Console.Error.WriteLine("  bt-send <file> <target-device-name-or-address>");
     }
-
-    private sealed record DeviceLookup(BluetoothDeviceInfo? Device, int ExitCode);
 }
